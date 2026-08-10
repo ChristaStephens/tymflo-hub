@@ -448,6 +448,174 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // ============= IMAGE EXTRACTOR ENDPOINT =============
+
+  app.post("/api/image/extract", async (req, res) => {
+    try {
+      const { url, crawlSubpages } = req.body;
+
+      if (!url) {
+        return res.status(400).json({ error: "URL is required" });
+      }
+
+      // Normalize URL
+      let normalizedUrl = url.trim();
+      if (!normalizedUrl.startsWith("http://") && !normalizedUrl.startsWith("https://")) {
+        normalizedUrl = "https://" + normalizedUrl;
+      }
+
+      let urlObj: URL;
+      try {
+        urlObj = new URL(normalizedUrl);
+      } catch {
+        return res.status(400).json({ error: "Invalid URL format" });
+      }
+
+      const BROWSER_HEADERS = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Upgrade-Insecure-Requests": "1",
+      };
+
+      const IMAGE_EXTENSIONS = /\.(jpe?g|png|gif|webp|svg|avif|bmp|tiff?|ico)(\?.*)?$/i;
+      const MAX_PAGES = crawlSubpages ? 10 : 1;
+      const TIMEOUT_MS = 12000;
+
+      const extractImagesFromHtml = (html: string, pageUrl: string): string[] => {
+        const base = new URL(pageUrl);
+        const found: string[] = [];
+
+        const resolve = (src: string): string | null => {
+          try {
+            const trimmed = src.trim();
+            if (!trimmed || trimmed.startsWith("data:")) return null;
+            return new URL(trimmed, base).href;
+          } catch { return null; }
+        };
+
+        // <img src="...">
+        const imgSrcMatches = html.matchAll(/<img[^>]+src=["']([^"']+)["']/gi);
+        for (const m of imgSrcMatches) {
+          const r = resolve(m[1]); if (r) found.push(r);
+        }
+
+        // <img srcset="..."> and <source srcset="...">
+        const srcsetMatches = html.matchAll(/srcset=["']([^"']+)["']/gi);
+        for (const m of srcsetMatches) {
+          const parts = m[1].split(",");
+          for (const part of parts) {
+            const src = part.trim().split(/\s+/)[0];
+            const r = resolve(src); if (r) found.push(r);
+          }
+        }
+
+        // og:image / twitter:image meta tags
+        const metaMatches = html.matchAll(/<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["'][^>]*content=["']([^"']+)["']/gi);
+        for (const m of metaMatches) {
+          const r = resolve(m[1]); if (r) found.push(r);
+        }
+        // Also handle reversed attribute order
+        const metaMatches2 = html.matchAll(/<meta[^>]+content=["']([^"']+)["'][^>]*(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["']/gi);
+        for (const m of metaMatches2) {
+          const r = resolve(m[1]); if (r) found.push(r);
+        }
+
+        // background-image: url(...)
+        const bgMatches = html.matchAll(/background(?:-image)?:\s*url\(["']?([^"')]+)["']?\)/gi);
+        for (const m of bgMatches) {
+          const r = resolve(m[1]); if (r && IMAGE_EXTENSIONS.test(r)) found.push(r);
+        }
+
+        return found;
+      };
+
+      const extractLinksFromHtml = (html: string, pageUrl: string, host: string): string[] => {
+        const base = new URL(pageUrl);
+        const links: string[] = [];
+        const hrefMatches = html.matchAll(/<a[^>]+href=["']([^"'#?]+)["']/gi);
+        for (const m of hrefMatches) {
+          try {
+            const abs = new URL(m[1].trim(), base);
+            if (abs.host === host && (abs.pathname.endsWith("/") || !abs.pathname.split("/").pop()?.includes("."))) {
+              links.push(abs.href);
+            }
+          } catch { /* skip */ }
+        }
+        return links;
+      };
+
+      const fetchPage = async (pageUrl: string, referer?: string): Promise<string | null> => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+        try {
+          const headers: Record<string, string> = { ...BROWSER_HEADERS };
+          if (referer) headers["Referer"] = referer;
+          const resp = await fetch(pageUrl, { signal: controller.signal, headers, redirect: "follow" });
+          clearTimeout(timer);
+          if (!resp.ok) return null;
+          const ct = resp.headers.get("content-type") || "";
+          if (!ct.includes("text/html") && !ct.includes("text/plain")) return null;
+          return await resp.text();
+        } catch {
+          clearTimeout(timer);
+          return null;
+        }
+      };
+
+      // --- Start crawl ---
+      const visited = new Set<string>();
+      const queue: string[] = [normalizedUrl];
+      const allImageUrls = new Set<string>();
+
+      while (queue.length > 0 && visited.size < MAX_PAGES) {
+        const pageUrl = queue.shift()!;
+        if (visited.has(pageUrl)) continue;
+        visited.add(pageUrl);
+
+        const html = await fetchPage(pageUrl, visited.size > 1 ? normalizedUrl : undefined);
+        if (!html) continue;
+
+        const imgs = extractImagesFromHtml(html, pageUrl);
+        imgs.forEach(u => allImageUrls.add(u));
+
+        if (crawlSubpages) {
+          const links = extractLinksFromHtml(html, pageUrl, urlObj.host);
+          for (const link of links) {
+            if (!visited.has(link)) queue.push(link);
+          }
+        }
+      }
+
+      // Filter to likely image URLs and deduplicate
+      const images = Array.from(allImageUrls).filter(u => {
+        try {
+          const parsed = new URL(u);
+          return parsed.protocol === "http:" || parsed.protocol === "https:";
+        } catch { return false; }
+      });
+
+      return res.json({
+        success: true,
+        images,
+        pagesCrawled: visited.size,
+        url: normalizedUrl,
+      });
+    } catch (error: any) {
+      console.error("Image extract error:", error);
+      if (error.name === "AbortError") {
+        return res.status(408).json({ error: "Request timed out. The website took too long to respond." });
+      }
+      return res.status(500).json({ error: "Failed to extract images. The site may be blocking automated access." });
+    }
+  });
+
   // ============= WEBSITE AUDIT ENDPOINT =============
 
   app.post("/api/audit/website", async (req, res) => {
