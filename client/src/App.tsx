@@ -21,6 +21,7 @@ import PDFMerge from "@/pages/tools/PDFMerge";
 import PDFSplit from "@/pages/tools/PDFSplit";
 import PDFCompress from "@/pages/tools/PDFCompress";
 import ImageConvert from "@/pages/tools/ImageConvert";
+import ImageExtractor from "@/pages/tools/ImageExtractor";
 import Timezone from "@/pages/tools/Timezone";
 import Pomodoro from "@/pages/tools/Pomodoro";
 import CurrencyConverter from "@/pages/tools/CurrencyConverter";
@@ -109,6 +110,7 @@ function AppRouter() {
       
       {/* Image & File Tools */}
       <Route path="/tools/image-convert" component={ImageConvert} />
+      <Route path="/tools/image-extractor" component={ImageExtractor} />
       
       {/* Statistics */}
       <Route path="/tools/mean-median-mode" component={MeanMedianMode} />
