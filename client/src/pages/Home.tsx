@@ -156,6 +156,15 @@ const allTools = [
     category: "Image Tools",
     categoryColor: "from-orange-500 to-pink-500",
   },
+  {
+    title: "Image Extractor",
+    description: "Extract and download all images from any webpage URL in one click.",
+    icon: ImageIcon,
+    href: "/tools/image-extractor",
+    badge: "New" as const,
+    category: "Image Tools",
+    categoryColor: "from-orange-500 to-pink-500",
+  },
 
   // ============ FINANCE CALCULATORS ============
   {
