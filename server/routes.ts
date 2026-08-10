@@ -471,16 +471,66 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ error: "Invalid URL format" });
       }
 
+      // Only allow http/https
+      if (urlObj.protocol !== "http:" && urlObj.protocol !== "https:") {
+        return res.status(400).json({ error: "Only HTTP and HTTPS URLs are supported" });
+      }
+
+      // ── SSRF protection ───────────────────────────────────────────────────────
+      // Resolve the hostname and reject private / loopback / link-local / reserved
+      // IPs so attackers cannot probe internal infrastructure.
+      const dnsLib = await import("dns");
+      const netLib = await import("net");
+
+      const isPrivateIp = (ip: string): boolean => {
+        // Reject loopback
+        if (ip === "127.0.0.1" || ip === "::1" || ip.startsWith("127.")) return true;
+        // Reject link-local (169.254.x.x, fe80::/10)
+        if (ip.startsWith("169.254.")) return true;
+        if (ip.toLowerCase().startsWith("fe80")) return true;
+        // Reject private RFC1918 ranges
+        if (ip.startsWith("10.")) return true;
+        if (ip.startsWith("192.168.")) return true;
+        if (ip.startsWith("172.")) {
+          const second = parseInt(ip.split(".")[1], 10);
+          if (second >= 16 && second <= 31) return true;
+        }
+        // Reject multicast / broadcast / reserved
+        if (ip.startsWith("224.") || ip.startsWith("240.") || ip === "255.255.255.255") return true;
+        // Reject IPv6 loopback / unspecified / unique-local
+        const lower = ip.toLowerCase();
+        if (lower === "::" || lower.startsWith("fc") || lower.startsWith("fd")) return true;
+        return false;
+      };
+
+      const safeResolveHost = async (hostname: string): Promise<boolean> => {
+        try {
+          // If the input is already a bare IP, check it directly
+          if (netLib.isIP(hostname)) {
+            return !isPrivateIp(hostname);
+          }
+          const addresses: string[] = await new Promise((resolve, reject) =>
+            dnsLib.resolve(hostname, (err, addrs) => (err ? reject(err) : resolve(addrs)))
+          );
+          // All resolved addresses must be public
+          return addresses.length > 0 && addresses.every(a => !isPrivateIp(a));
+        } catch {
+          return false; // Unresolvable hostname → deny
+        }
+      };
+
+      const hostAllowed = await safeResolveHost(urlObj.hostname);
+      if (!hostAllowed) {
+        return res.status(400).json({ error: "The provided URL resolves to a restricted or private address." });
+      }
+      // ─────────────────────────────────────────────────────────────────────────
+
       const BROWSER_HEADERS = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br",
         "Cache-Control": "no-cache",
         "Pragma": "no-cache",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
         "Upgrade-Insecure-Requests": "1",
       };
 
@@ -496,42 +546,39 @@ export async function registerRoutes(app: Express): Promise<Server> {
           try {
             const trimmed = src.trim();
             if (!trimmed || trimmed.startsWith("data:")) return null;
-            return new URL(trimmed, base).href;
+            const abs = new URL(trimmed, base);
+            if (abs.protocol !== "http:" && abs.protocol !== "https:") return null;
+            return abs.href;
           } catch { return null; }
         };
 
-        // <img src="...">
-        const imgSrcMatches = html.matchAll(/<img[^>]+src=["']([^"']+)["']/gi);
-        for (const m of imgSrcMatches) {
+        // <img src="..."> — use Array.from to satisfy TS downlevel target
+        Array.from(html.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)).forEach(m => {
           const r = resolve(m[1]); if (r) found.push(r);
-        }
+        });
 
         // <img srcset="..."> and <source srcset="...">
-        const srcsetMatches = html.matchAll(/srcset=["']([^"']+)["']/gi);
-        for (const m of srcsetMatches) {
-          const parts = m[1].split(",");
-          for (const part of parts) {
+        Array.from(html.matchAll(/srcset=["']([^"']+)["']/gi)).forEach(m => {
+          m[1].split(",").forEach(part => {
             const src = part.trim().split(/\s+/)[0];
             const r = resolve(src); if (r) found.push(r);
-          }
-        }
+          });
+        });
 
-        // og:image / twitter:image meta tags
-        const metaMatches = html.matchAll(/<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["'][^>]*content=["']([^"']+)["']/gi);
-        for (const m of metaMatches) {
+        // og:image / twitter:image meta tags (property before content)
+        Array.from(html.matchAll(/<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["'][^>]*content=["']([^"']+)["']/gi)).forEach(m => {
           const r = resolve(m[1]); if (r) found.push(r);
-        }
-        // Also handle reversed attribute order
-        const metaMatches2 = html.matchAll(/<meta[^>]+content=["']([^"']+)["'][^>]*(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["']/gi);
-        for (const m of metaMatches2) {
+        });
+
+        // og:image / twitter:image meta tags (content before property)
+        Array.from(html.matchAll(/<meta[^>]+content=["']([^"']+)["'][^>]*(?:property|name)=["'](?:og:image|twitter:image(?::src)?)["']/gi)).forEach(m => {
           const r = resolve(m[1]); if (r) found.push(r);
-        }
+        });
 
         // background-image: url(...)
-        const bgMatches = html.matchAll(/background(?:-image)?:\s*url\(["']?([^"')]+)["']?\)/gi);
-        for (const m of bgMatches) {
+        Array.from(html.matchAll(/background(?:-image)?:\s*url\(["']?([^"')]+)["']?\)/gi)).forEach(m => {
           const r = resolve(m[1]); if (r && IMAGE_EXTENSIONS.test(r)) found.push(r);
-        }
+        });
 
         return found;
       };
@@ -539,34 +586,66 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const extractLinksFromHtml = (html: string, pageUrl: string, host: string): string[] => {
         const base = new URL(pageUrl);
         const links: string[] = [];
-        const hrefMatches = html.matchAll(/<a[^>]+href=["']([^"'#?]+)["']/gi);
-        for (const m of hrefMatches) {
+        Array.from(html.matchAll(/<a[^>]+href=["']([^"'#?]+)["']/gi)).forEach(m => {
           try {
             const abs = new URL(m[1].trim(), base);
-            if (abs.host === host && (abs.pathname.endsWith("/") || !abs.pathname.split("/").pop()?.includes("."))) {
+            if (
+              abs.host === host &&
+              (abs.protocol === "http:" || abs.protocol === "https:") &&
+              (abs.pathname.endsWith("/") || !abs.pathname.split("/").pop()?.includes("."))
+            ) {
               links.push(abs.href);
             }
           } catch { /* skip */ }
-        }
+        });
         return links;
       };
 
+      // Fetch a single page, validating the final URL after any redirects.
+      // We disable automatic redirects and follow them manually so every hop
+      // can be checked against the SSRF allow-list.
       const fetchPage = async (pageUrl: string, referer?: string): Promise<string | null> => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-        try {
-          const headers: Record<string, string> = { ...BROWSER_HEADERS };
-          if (referer) headers["Referer"] = referer;
-          const resp = await fetch(pageUrl, { signal: controller.signal, headers, redirect: "follow" });
-          clearTimeout(timer);
+        let currentUrl = pageUrl;
+        const MAX_REDIRECTS = 5;
+        let redirectsLeft = MAX_REDIRECTS;
+
+        while (redirectsLeft-- > 0) {
+          let currentObj: URL;
+          try { currentObj = new URL(currentUrl); } catch { return null; }
+
+          // Validate every hop
+          const allowed = await safeResolveHost(currentObj.hostname);
+          if (!allowed) return null;
+
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+          let resp: Response;
+          try {
+            const headers: Record<string, string> = { ...BROWSER_HEADERS };
+            if (referer) headers["Referer"] = referer;
+            resp = await fetch(currentUrl, { signal: controller.signal, headers, redirect: "manual" });
+            clearTimeout(timer);
+          } catch {
+            clearTimeout(timer);
+            return null;
+          }
+
+          // Follow redirects manually
+          if (resp.status >= 300 && resp.status < 400) {
+            const location = resp.headers.get("location");
+            if (!location) return null;
+            try {
+              currentUrl = new URL(location, currentUrl).href;
+            } catch { return null; }
+            continue;
+          }
+
           if (!resp.ok) return null;
           const ct = resp.headers.get("content-type") || "";
           if (!ct.includes("text/html") && !ct.includes("text/plain")) return null;
           return await resp.text();
-        } catch {
-          clearTimeout(timer);
-          return null;
         }
+        return null; // Too many redirects
       };
 
       // --- Start crawl ---
@@ -587,13 +666,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
         if (crawlSubpages) {
           const links = extractLinksFromHtml(html, pageUrl, urlObj.host);
-          for (const link of links) {
-            if (!visited.has(link)) queue.push(link);
-          }
+          links.forEach(link => { if (!visited.has(link)) queue.push(link); });
         }
       }
 
-      // Filter to likely image URLs and deduplicate
+      // Filter to http/https image URLs only
       const images = Array.from(allImageUrls).filter(u => {
         try {
           const parsed = new URL(u);
